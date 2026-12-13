@@ -66,6 +66,9 @@ it is roughly twice as quick — a module that takes two minutes serially takes 
 when you are chasing a failure whose output you want in order, or when the tests under it
 share something a parallel run would have two workers both own.
 
+Parallel starts one worker per CPU core. Where memory runs out before cores do, cap them
+with `--processes=4`.
+
 A target is a module name, a path under the modules directory or `tests/`, or a file. A
 bare name is resolved to the module's own directory; a `name/rest/of/path` has only its
 first segment resolved.
@@ -101,6 +104,7 @@ than the directory it sits in. A module whose directory is there but whose entry
 | `--export=` | Write the scoreboard to a file; the extension picks the format, and either half of the name may be left off (implies `--totals`) |
 | `--artisan` | Run `php artisan test` rather than `vendor/bin/pest` |
 | `-p` | Pest's `--parallel`. Use it by default |
+| `--processes=` | How many parallel workers, instead of one per CPU core; implies `-p` |
 
 Pest's own options pass straight through — `--parallel`, `--filter`, `--bail` and the rest.
 With `--parallel` and a module named, the module becomes a `--filter` regex instead of a
