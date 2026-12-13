@@ -1084,6 +1084,26 @@ describe('--parallel with a specific module', function () {
         Process::assertRan(fn ($process) => ! in_array('--do-not-fail-on-empty-test-suite', $process->command, true));
     });
 
+    it('passes --processes on to cap the workers', function () {
+        Process::fake();
+
+        $this->artisan('module:test', ['modules' => ['Example'], '--parallel' => true, '--processes' => '4'])->assertSuccessful();
+
+        Process::assertRan(fn ($process) => in_array('--processes=4', $process->command, true)
+            && count(array_keys($process->command, '--parallel', true)) === 1);
+    });
+
+    it('runs in parallel when only --processes is given', function () {
+        Process::fake();
+
+        $this->artisan('module:test', ['modules' => ['Example'], '--processes' => '4'])->assertSuccessful();
+
+        Process::assertRan(fn ($process) => in_array('--parallel', $process->command, true)
+            && in_array('--processes=4', $process->command, true)
+            && Arr::first($process->command, fn ($token) => str_starts_with((string) $token, '--filter=')) !== null
+            && ! in_array('modules/Example', $process->command, true));
+    });
+
     it('still appends the positional path when --parallel is not used', function () {
         Process::fake();
 

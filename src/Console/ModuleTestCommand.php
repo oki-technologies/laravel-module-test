@@ -68,6 +68,7 @@ class ModuleTestCommand extends Command
         'test-suffix' => true,
         // Execution
         'parallel' => false,
+        'processes' => true,
         'update-snapshots' => false,
         'update-shards' => false,
         'globals-backup' => false,
@@ -399,7 +400,7 @@ class ModuleTestCommand extends Command
             // specific module and --parallel are requested, translate the path into a
             // --filter regex matching that module's namespace instead of appending it
             // positionally. A --filter the caller already passed takes precedence.
-            $usingParallel = (bool) $this->option('parallel');
+            $usingParallel = in_array('--parallel', $passthrough, true);
             $modulePassthrough = $passthrough;
 
             if ($usingParallel && $module && ! $this->option('filter')) {
@@ -1339,6 +1340,12 @@ class ModuleTestCommand extends Command
             } elseif ($value) {
                 $args[] = "--{$name}";
             }
+        }
+
+        // A worker count means nothing to a serial run, so naming one asks for
+        // a parallel one.
+        if ($this->option('processes') !== null && ! $this->option('parallel')) {
+            $args[] = '--parallel';
         }
 
         return $args;
