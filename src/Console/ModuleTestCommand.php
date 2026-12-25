@@ -12,6 +12,7 @@ use Illuminate\Support\Str;
 use Nwidart\Modules\Facades\Module;
 use Oki\ModuleTest\Support\ScopedCoverageReport;
 use Oki\ModuleTest\Support\ScoreboardExport;
+use Oki\ModuleTest\Support\DirtyTests;
 use Symfony\Component\Finder\SplFileInfo;
 
 class ModuleTestCommand extends Command
@@ -48,7 +49,6 @@ class ModuleTestCommand extends Command
         'pr' => true,
         'pull-request' => true,
         'retry' => false,
-        'dirty' => false,
         'flaky' => false,
         'all' => false,
         'list-suites' => false,
@@ -241,6 +241,10 @@ class ModuleTestCommand extends Command
      */
     public function handle(): int
     {
+        if ($this->input->hasParameterOption('--dirty')) {
+            return $this->dirty();
+        }
+
         $sort = $this->text('sort') ?? '';
 
         if (! in_array($sort, ['asc', 'desc', 'none'], true)) {
@@ -684,6 +688,238 @@ class ModuleTestCommand extends Command
         }
 
         return $exitCode;
+    }
+
+    /**
+     * `--dirty`: the tests the changed files put in question, and each changed
+     * source file held to the floor on its own.
+     *
+     * Changed is what the working tree holds that HEAD does not, and, where a
+     * ref is given, what HEAD holds that the ref does not. The chosen tests
+     * run a module at a time, each module under its own process, since the
+     * suites of two modules are not meant to be loaded together; the coverage
+     * of every process is merged and reported for the changed files alone.
+     * Answers a failure where a changed file is under the floor or has no
+     * test, where the tests fail, or where the change cannot be read from git.
+     */
+    private function dirty(): int
+    {
+        $unsupported = collect(['totals', 'export', 'root', 'mins', 'from', 'to', 'limit', 'take', 'pick', 'shard', 'durations'])
+            ->filter(fn (string $option): bool => (bool) $this->option($option));
+
+        if ($unsupported->isNotEmpty() || (array) $this->argument('modules') !== []) {
+            $this->components->error('--dirty takes its modules from the change: drop the module names and --totals, --export, --root, --mins, --from, --to, --limit, --shard and --durations. Write --dirty last, or as --dirty=ref.');
+
+            return self::FAILURE;
+        }
+
+        $ref = $this->text('dirty') ?: null;
+
+        if ($ref !== null && $this->git(['rev-parse', '--verify', '--quiet', $ref.'^{commit}']) === null) {
+            $this->components->error("Cannot read [{$ref}] as a git ref. Fetch it, or name another with --dirty=ref.");
+
+            return self::FAILURE;
+        }
+
+        $changed = [];
+
+        foreach (array_filter([
+            $ref === null ? null : ['diff', '--name-only', '--relative', '--diff-filter=ACMR', $ref.'...HEAD'],
+            ['diff', '--name-only', '--relative', '--diff-filter=ACMR', 'HEAD'],
+            ['ls-files', '--others', '--exclude-standard'],
+        ]) as $arguments) {
+            foreach (preg_split('/\R/', (string) $this->git($arguments), -1, PREG_SPLIT_NO_EMPTY) ?: [] as $path) {
+                if (is_file(base_path($path)) && ! in_array($path, $changed, true)) {
+                    $changed[] = $path;
+                }
+            }
+        }
+
+        $areas = [];
+
+        foreach ($this->modulePaths() as $module) {
+            $areas[] = ['label' => $module['name'], 'source' => $module['path'].'/app', 'tests' => $module['path'].'/tests'];
+        }
+
+        $areas[] = ['label' => self::ROOT_LABEL, 'source' => self::ROOT_SOURCE, 'tests' => self::ROOT_TESTS];
+
+        $plan = (new DirtyTests(rtrim(base_path(), '/'), $areas))->select($changed);
+        $tests = array_keys($plan['tests']);
+        $sources = array_keys($plan['sources']);
+        $count = collect($tests)->sum(fn (string $test): int => (int) preg_match_all('/^\s*(?:it|test)\(/m', (string) file_get_contents(base_path($test))));
+
+        $this->newLine();
+        $this->output->writeln(sprintf(
+            '  Dirty%s: %d source %s, %d test %s selected (%d tests)',
+            $ref === null ? '' : " since <fg=cyan;options=bold>{$ref}</>",
+            count($sources),
+            Str::plural('file', count($sources)),
+            count($tests),
+            Str::plural('file', count($tests)),
+            $count,
+        ));
+
+        foreach (array_slice($plan['tests'], 0, 15, true) as $test => $why) {
+            $this->output->writeln("    {$test} <fg=gray>(".implode('; ', array_slice($why, 0, 3)).')</>');
+        }
+
+        if (count($tests) > 15) {
+            $this->output->writeln('    <fg=gray>and '.(count($tests) - 15).' more</>');
+        }
+
+        $left = [];
+
+        foreach ($plan['skipped'] as $label => $why) {
+            $left[$why][] = (string) $label;
+        }
+
+        foreach ($left as $why => $labels) {
+            $this->output->writeln('  Skipped '.$this->few($labels).": {$why}");
+        }
+
+        $unselected = array_keys(array_filter($plan['sources'], fn (array $chosen): bool => $chosen === []));
+
+        if ($tests === []) {
+            return $this->dirtyVerdict([], $unselected);
+        }
+
+        $min = $this->text('min');
+        $parallel = (bool) $this->option('parallel');
+        $started = microtime(true);
+        $exit = self::SUCCESS;
+        $reports = [];
+
+        $this->newLine();
+
+        foreach ($this->groupedByArea($tests, $areas) as $label => $group) {
+            $clover = $sources === [] ? null : ScopedCoverageReport::fileFor('dirty-'.$label);
+            $passthrough = $this->pestOptionArgs();
+
+            if (! $this->option('filter')) {
+                $passthrough[] = '--filter=/'.collect($group['tests'])
+                    ->map(fn (string $test): string => substr($this->parallelFilterFor($test), 1, -1))
+                    ->implode('|').'/';
+            }
+
+            if ($parallel && ! in_array('--do-not-fail-on-empty-test-suite', $passthrough, true)) {
+                $passthrough[] = '--do-not-fail-on-empty-test-suite';
+            }
+
+            if ($clover !== null && is_file($clover)) {
+                unlink($clover);
+            }
+
+            $process = Process::forever()
+                ->env($this->testEnvironmentOverrides())
+                ->run(array_values(array_filter([
+                    PHP_BINARY,
+                    ...($clover !== null ? ['-d', 'pcov.directory='.base_path()] : []),
+                    ...($this->option('artisan') ? [base_path('artisan'), 'test'] : [base_path('vendor/bin/pest')]),
+                    $clover !== null ? '--coverage-clover='.$clover : null,
+                    ...$passthrough,
+                    $parallel ? null : $group['path'],
+                ])), fn (string $type, string $output) => $this->output->write($output));
+
+            if (! $process->successful()) {
+                $exit = $process->exitCode() ?: self::FAILURE;
+            }
+
+            if ($clover !== null) {
+                $reports[] = $clover;
+            }
+        }
+
+        $short = [];
+        $empty = [];
+
+        if ($sources !== []) {
+            $merged = ScopedCoverageReport::fileFor('dirty');
+            ScopedCoverageReport::merge($reports, $merged);
+
+            $report = new ScopedCoverageReport('', 'Dirty', $sources);
+
+            $this->newLine();
+            $this->output->write($report->render($merged, ScopedCoverageReport::took(microtime(true) - $started)));
+
+            $empty = $report->statementless($merged);
+            $short = $min === null ? [] : $report->shortfalls($merged, (float) $min);
+
+            foreach ([...$reports, $merged] as $file) {
+                if (is_file($file)) {
+                    unlink($file);
+                }
+            }
+        }
+
+        // Under a floor, a file no test was chosen for is held to it like any
+        // other: tests reaching it by a route or a binding are what coverage
+        // is for. Without one, nothing else says it is untested.
+        $failed = $this->dirtyVerdict($short, $min === null ? array_values(array_diff($unselected, $empty)) : [], $min);
+
+        return $exit !== self::SUCCESS ? $exit : $failed;
+    }
+
+    /**
+     * The chosen tests a module at a time, each with the directory of its
+     * tests, which a run that is not parallel takes as its one path.
+     *
+     * @param  list<string>  $tests
+     * @param  list<array{label: string, source: string, tests: string}>  $areas
+     * @return array<string, array{path: string, tests: list<string>}>
+     */
+    private function groupedByArea(array $tests, array $areas): array
+    {
+        $groups = [];
+
+        foreach ($tests as $test) {
+            foreach ($areas as $area) {
+                if (str_starts_with($test, $area['tests'].'/')) {
+                    $groups[$area['label']]['path'] = $area['tests'];
+                    $groups[$area['label']]['tests'][] = $test;
+                }
+            }
+        }
+
+        return $groups;
+    }
+
+    /**
+     * Says what held the changed files back from the floor, and answers the
+     * exit code for it.
+     *
+     * @param  array<string, array{percentage: float, lines: string}>  $short
+     * @param  list<string>  $unselected
+     */
+    private function dirtyVerdict(array $short, array $unselected, ?string $min = null): int
+    {
+        foreach ($short as $file => $result) {
+            $this->output->writeln(sprintf(
+                '  <fg=white;bg=red;options=bold> FAIL </> <fg=cyan;options=bold>%s</> is below the floor <fg=red;options=bold>%s %%</> / <fg=white;options=bold>%s %%</>%s',
+                $file,
+                ScopedCoverageReport::reached($result['percentage']),
+                ScopedCoverageReport::asked((float) $min),
+                $result['lines'] === '' ? ' (not in the coverage report)' : ", lines {$result['lines']} never run",
+            ));
+        }
+
+        if ($unselected !== []) {
+            $this->output->writeln('  <fg=white;bg=red;options=bold> FAIL </> no test selected for '.implode(', ', $unselected).': name one for the class, or have a test use it');
+        }
+
+        return $short === [] && $unselected === [] ? self::SUCCESS : self::FAILURE;
+    }
+
+    /**
+     * What a git command printed, trimmed; null where it failed or said
+     * nothing, so a ref that is not there reads the same as no output.
+     *
+     * @param  list<string>  $arguments
+     */
+    private function git(array $arguments): ?string
+    {
+        $result = Process::path(base_path())->run(['git', ...$arguments]);
+
+        return $result->successful() && trim($result->output()) !== '' ? trim($result->output()) : null;
     }
 
     /**
@@ -1299,6 +1535,7 @@ class ModuleTestCommand extends Command
             '{--shard= : Run one part of the run, as index/total — 2/4 is the second of four parts of about equal weight (after --from/--to/--limit)}',
             '{--durations= : A scoreboard written by --export=….json, whose seconds weigh each module for --shard; without one, a module weighs as many tests as it holds}',
             '{--pick= : The same as --limit}',
+            '{--dirty= : Run only the tests the changed files put in question, and hold each changed source file to --min on its own. Changed is the working tree against HEAD, and with a ref, what HEAD holds that the ref does not. Write it last or as --dirty=ref, since a value takes the token after it}',
             '{--artisan : Run via php artisan test instead of the pest binary}',
             '{--export= : Write the scoreboard to a file; the extension picks the format ('.implode(', ', ScoreboardExport::formats()).'), and either half of the name may be left off — on its own it writes coverage.json (implies --totals)}',
         ];

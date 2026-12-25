@@ -57,6 +57,7 @@ php artisan module:test -t --from=Tag --to=12     # picking a run back up where 
 php artisan module:test -t --from=Tag --limit=5  # or just the next five of them
 php artisan module:test -t --root                 # every module, and the root tests/ suite beside them
 php artisan module:test -t --root Root            # the root suite on its own
+php artisan module:test -p --min=100 --dirty=origin/main   # only what the change touched, each file held to 100
 php artisan module:test -p --export                # the same scoreboard, kept as coverage.json
 php artisan module:test -p --export=coverage.png   # or as a picture of itself
 ```
@@ -102,6 +103,7 @@ than the directory it sits in. A module whose directory is there but whose entry
 | `--shard=` | Run one part of the run, as `index/total`: `2/4` is the second of four parts of about equal weight |
 | `--durations=` | A scoreboard written by `--export=….json`, whose seconds weigh each module for `--shard` |
 | `--export=` | Write the scoreboard to a file; the extension picks the format, and either half of the name may be left off (implies `--totals`) |
+| `--dirty[=ref]` | Run the tests of the changed files and of their callers, and hold each changed source file to `--min` on its own; see [Gating a pull request](#gating-a-pull-request) |
 | `--artisan` | Run `php artisan test` rather than `vendor/bin/pest` |
 | `-p` | Pest's `--parallel`. Use it by default |
 | `--processes=` | How many parallel workers, instead of one per CPU core; implies `-p` |
@@ -116,6 +118,60 @@ Without it a module whose tests all pass is still named in `tests failed in …`
 it is depends on how the shards happen to fall. Only the empty shard is excused — a real
 failure still fails, and a module with no tests of its own still scores 0 % against the
 coverage floor.
+
+### Gating a pull request
+
+`module:test` already runs a file or a path, and holds a module to `--min` as a whole. `--dirty`
+adds two things to that, and nothing else:
+
+- **It picks the tests itself.** Given the changed files, it finds the tests of those files and of
+  the classes that call them, in any module, where a path has to be named by hand and cannot know
+  who calls what.
+- **It holds each changed source file to the floor on its own.** A path run is measured as a total
+  over the module, so one file at 100 % carries another at 80 %. Here each file is its own floor,
+  and a changed file nothing tests fails.
+
+```bash
+php artisan module:test -p --compact --min=100 --dirty=origin/release/v1.0.8   # a branch: its commits and the working tree
+php artisan module:test -p --compact --min=100 --dirty                          # the working tree alone, as Pint's --dirty
+```
+
+The changed files are what the working tree holds that `HEAD` does not, new files included, and,
+where a ref is given, what `HEAD` holds that the ref does not (`git diff <ref>...HEAD`). A changed
+`.php` file under a module's `app/` (or the root `app/`) is changed source. The tests chosen for it:
+
+- the test files the change itself changed;
+- a test in the same module named for the class (`Foo` is `FooTest`);
+- a test in any module, or the root suite, that names the class in full or in a `use`;
+- the same two for every source class that names the changed one, its direct callers.
+
+A name is searched for as text. The chosen tests run a module at a time, each module in its own
+process, as a `--filter` over their classes (plus the module's tests directory unless `-p` is
+given); `-p`, `--compact`, `--artisan` and a `--filter` of your own work as they do elsewhere.
+The coverage of every process is merged, so a file exercised from another module counts.
+
+The run says how many source files and test files (and tests) were selected, why each is there,
+and which modules it left out and why: nothing changed in them, or only files outside `app/`
+changed, which the report does not measure.
+
+The report holds the changed files alone, a row each with the lines nothing ran. The run fails
+naming every file under `--min`, with those lines; a file no test was chosen for passes where
+the others' tests reached it fully. Without `--min` nothing is held, except that a changed source
+file with no test chosen and statements to run is named as untested. Where tests fail, the exit code is theirs.
+
+The option takes the token after it as its value, so write it last or as `--dirty=ref`; a ref git
+cannot read fails before anything runs. The change names the modules, so a module name, `--root`,
+`--totals`, `--export`, `--mins`, `--from`, `--to`, `--limit` and `--shard` are refused with it.
+Under `-p` the chosen tests of every module are given to ParaTest without a path, which loads
+files of other modules too: a global helper two modules declare under one name stops the run
+with `Cannot redeclare function`. Leave `-p` off there, and each module runs on its own path.
+`--dirty` here is the option's own: Pest's `--dirty` is not passed through.
+
+What it does not see: a test reaching code only by a string, a container binding, a route, a
+view, an event name or a config key; a caller more than one step away; a change outside `app/`
+(routes, config, migrations, views), which is listed as not measured; and code whose only
+caller has no test of its own. Coverage is still collected over the whole source tree and
+reported for the changed files only. Run the whole module before a release.
 
 ### The root suite
 
