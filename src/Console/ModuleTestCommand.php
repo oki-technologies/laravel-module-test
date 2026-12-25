@@ -851,7 +851,10 @@ class ModuleTestCommand extends Command
             }
         }
 
-        $failed = $this->dirtyVerdict($short, array_values(array_diff($unselected, $empty)), $min);
+        // Under a floor, a file no test was chosen for is held to it like any
+        // other: tests reaching it by a route or a binding are what coverage
+        // is for. Without one, nothing else says it is untested.
+        $failed = $this->dirtyVerdict($short, $min === null ? array_values(array_diff($unselected, $empty)) : [], $min);
 
         return $exit !== self::SUCCESS ? $exit : $failed;
     }

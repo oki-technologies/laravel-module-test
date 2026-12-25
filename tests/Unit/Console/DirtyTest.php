@@ -171,21 +171,32 @@ describe('--dirty', function () {
         expect($code)->toBe(0);
     });
 
-    it('fails a changed file no test was selected for, unless it has nothing to run', function () {
+    it('holds a changed file no test was chosen for to the floor, and names it where there is none', function () {
         dirty_class('Example', 'Foo');
         dirty_class('Example', 'Contract');
+        dirty_class('Example', 'Reached');
         dirty_test('Example', 'ContractTest', "it('a', fn () => 1);");
         dirty_class('Sample', 'Lonely');
-        dirty_fake(
-            ['modules/Example/app/Foo.php', 'modules/Example/app/Contract.php', 'modules/Sample/app/Lonely.php'],
-            ['modules/Example/app/Foo.php' => [], 'modules/Example/app/Contract.php' => [3 => 1], 'modules/Sample/app/Lonely.php' => [3 => 0]],
-        );
+        $lines = [
+            'modules/Example/app/Foo.php' => [],
+            'modules/Example/app/Contract.php' => [3 => 1],
+            'modules/Example/app/Reached.php' => [3 => 1],
+            'modules/Sample/app/Lonely.php' => [3 => 0],
+        ];
+        $changed = ['modules/Example/app/Foo.php', 'modules/Example/app/Contract.php', 'modules/Example/app/Reached.php', 'modules/Sample/app/Lonely.php'];
 
+        dirty_fake($changed, $lines);
         [$code, $output] = dirty_run();
 
+        dirty_fake($changed, $lines);
+        [$unfloored, $said] = dirty_run(['--min' => null]);
+
         expect($code)->toBe(1)
-            ->and($output)->toContain('no test selected for modules/Sample/app/Lonely.php')
-            ->and($output)->not->toContain('selected for modules/Example/app/Foo.php');
+            ->and($output)->toContain('modules/Sample/app/Lonely.php is below the floor')
+            ->and($output)->not->toContain('no test selected')
+            ->and($unfloored)->toBe(1)
+            ->and($said)->toContain('no test selected for modules/Example/app/Reached.php, modules/Sample/app/Lonely.php')
+            ->and($said)->not->toContain('selected for modules/Example/app/Foo.php');
     });
 
     it('runs nothing and fails when a changed file has no test at all', function () {

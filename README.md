@@ -155,13 +155,16 @@ and which modules it left out and why: nothing changed in them, or only files ou
 changed, which the report does not measure.
 
 The report holds the changed files alone, a row each with the lines nothing ran. The run fails
-naming every file under `--min`, with those lines, and every changed source file with no test
-selected unless it has no statements to run. Without `--min` the rows are reported and nothing is
-held. Where tests fail, the exit code is theirs.
+naming every file under `--min`, with those lines; a file no test was chosen for passes where
+the others' tests reached it fully. Without `--min` nothing is held, except that a changed source
+file with no test chosen and statements to run is named as untested. Where tests fail, the exit code is theirs.
 
 The option takes the token after it as its value, so write it last or as `--dirty=ref`; a ref git
 cannot read fails before anything runs. The change names the modules, so a module name, `--root`,
 `--totals`, `--export`, `--mins`, `--from`, `--to`, `--limit` and `--shard` are refused with it.
+Under `-p` the chosen tests of every module are given to ParaTest without a path, which loads
+files of other modules too: a global helper two modules declare under one name stops the run
+with `Cannot redeclare function`. Leave `-p` off there, and each module runs on its own path.
 `--dirty` here is the option's own: Pest's `--dirty` is not passed through.
 
 What it does not see: a test reaching code only by a string, a container binding, a route, a
