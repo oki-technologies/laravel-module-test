@@ -12,6 +12,7 @@ use Illuminate\Support\Str;
 use Nwidart\Modules\Facades\Module;
 use Oki\ModuleTest\Support\ScopedCoverageReport;
 use Oki\ModuleTest\Support\ScoreboardExport;
+use Oki\ModuleTest\Support\TouchedTests;
 use Symfony\Component\Finder\SplFileInfo;
 
 class ModuleTestCommand extends Command
@@ -241,6 +242,10 @@ class ModuleTestCommand extends Command
      */
     public function handle(): int
     {
+        if ($this->input->hasParameterOption('--touched')) {
+            return $this->touched();
+        }
+
         $sort = $this->text('sort') ?? '';
 
         if (! in_array($sort, ['asc', 'desc', 'none'], true)) {
@@ -684,6 +689,193 @@ class ModuleTestCommand extends Command
         }
 
         return $exitCode;
+    }
+
+    /**
+     * `--touched`: the tests the changed files put in question, and each
+     * changed source file held to the floor on its own.
+     *
+     * One run for everything chosen, across modules, and one report of the
+     * touched files alone. Answers a failure where a touched file is under the
+     * floor or has no test, where the tests fail, or where the change cannot
+     * be read from git.
+     */
+    private function touched(): int
+    {
+        $unsupported = collect(['totals', 'export', 'root', 'mins', 'from', 'to', 'limit', 'take', 'pick', 'shard', 'durations'])
+            ->filter(fn (string $option): bool => (bool) $this->option($option));
+
+        if ($unsupported->isNotEmpty() || (array) $this->argument('modules') !== []) {
+            $this->components->error('--touched takes its modules from the change: drop the module names and --totals, --export, --root, --mins, --from, --to, --limit, --shard and --durations. Write --touched last, or as --touched=ref.');
+
+            return self::FAILURE;
+        }
+
+        $configured = Config::get('module-test.touched_base');
+        $base = $this->text('touched') ?: (is_string($configured) && $configured !== '' ? $configured : null)
+            ?? $this->git(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
+            ?? 'origin/main';
+
+        if ($this->git(['rev-parse', '--verify', '--quiet', $base.'^{commit}']) === null) {
+            $this->components->error("Cannot read [{$base}] as a git ref. Fetch it, or name another with --touched=ref.");
+
+            return self::FAILURE;
+        }
+
+        $changed = [];
+
+        foreach ([
+            ['diff', '--name-only', '--relative', '--diff-filter=ACMR', $base.'...HEAD'],
+            ['diff', '--name-only', '--relative', '--diff-filter=ACMR', 'HEAD'],
+            ['ls-files', '--others', '--exclude-standard'],
+        ] as $arguments) {
+            foreach (preg_split('/\R/', (string) $this->git($arguments), -1, PREG_SPLIT_NO_EMPTY) ?: [] as $path) {
+                if (is_file(base_path($path)) && ! in_array($path, $changed, true)) {
+                    $changed[] = $path;
+                }
+            }
+        }
+
+        $areas = [];
+
+        foreach ($this->modulePaths() as $module) {
+            $areas[] = ['label' => $module['name'], 'source' => $module['path'].'/app', 'tests' => $module['path'].'/tests'];
+        }
+
+        $areas[] = ['label' => self::ROOT_LABEL, 'source' => self::ROOT_SOURCE, 'tests' => self::ROOT_TESTS];
+
+        $plan = (new TouchedTests(rtrim(base_path(), '/'), $areas))->select($changed);
+        $tests = array_keys($plan['tests']);
+        $sources = array_keys($plan['sources']);
+        $count = collect($tests)->sum(fn (string $test): int => (int) preg_match_all('/^\s*(?:it|test)\(/m', (string) file_get_contents(base_path($test))));
+
+        $this->newLine();
+        $this->output->writeln(sprintf(
+            '  Touched since <fg=cyan;options=bold>%s</>: %d source %s, %d test %s selected (%d tests)',
+            $base,
+            count($sources),
+            Str::plural('file', count($sources)),
+            count($tests),
+            Str::plural('file', count($tests)),
+            $count,
+        ));
+
+        foreach (array_slice($plan['tests'], 0, 15, true) as $test => $why) {
+            $this->output->writeln("    {$test} <fg=gray>(".implode('; ', array_slice($why, 0, 3)).')</>');
+        }
+
+        if (count($tests) > 15) {
+            $this->output->writeln('    <fg=gray>and '.(count($tests) - 15).' more</>');
+        }
+
+        $left = [];
+
+        foreach ($plan['skipped'] as $label => $why) {
+            $left[$why][] = (string) $label;
+        }
+
+        foreach ($left as $why => $labels) {
+            $this->output->writeln('  Skipped '.$this->few($labels).": {$why}");
+        }
+
+        $unselected = array_keys(array_filter($plan['sources'], fn (array $chosen): bool => $chosen === []));
+
+        if ($tests === []) {
+            return $this->touchedVerdict([], $unselected);
+        }
+
+        $min = $this->text('min');
+        $clover = $sources === [] ? null : ScopedCoverageReport::fileFor('touched');
+        $parallel = (bool) $this->option('parallel');
+        $passthrough = $this->pestOptionArgs();
+
+        if (! $this->option('filter')) {
+            $passthrough[] = '--filter=/'.collect($tests)
+                ->map(fn (string $test): string => substr($this->parallelFilterFor($test), 1, -1))
+                ->implode('|').'/';
+        }
+
+        if ($parallel && ! in_array('--do-not-fail-on-empty-test-suite', $passthrough, true)) {
+            $passthrough[] = '--do-not-fail-on-empty-test-suite';
+        }
+
+        if ($clover !== null && is_file($clover)) {
+            unlink($clover);
+        }
+
+        $started = microtime(true);
+
+        $this->newLine();
+
+        $process = Process::forever()
+            ->env($this->testEnvironmentOverrides())
+            ->run(array_values(array_filter([
+                PHP_BINARY,
+                ...($clover !== null ? ['-d', 'pcov.directory='.base_path()] : []),
+                ...($this->option('artisan') ? [base_path('artisan'), 'test'] : [base_path('vendor/bin/pest')]),
+                $clover !== null ? '--coverage-clover='.$clover : null,
+                ...$passthrough,
+            ])), fn (string $type, string $output) => $this->output->write($output));
+
+        $short = [];
+        $empty = [];
+
+        if ($clover !== null) {
+            $report = new ScopedCoverageReport('', 'Touched', $sources);
+
+            $this->newLine();
+            $this->output->write($report->render($clover, ScopedCoverageReport::took(microtime(true) - $started)));
+
+            $empty = $report->statementless($clover);
+            $short = $min === null ? [] : $report->shortfalls($clover, (float) $min);
+
+            if (is_file($clover)) {
+                unlink($clover);
+            }
+        }
+
+        $failed = $this->touchedVerdict($short, array_values(array_diff($unselected, $empty)), $min);
+
+        return $process->successful() ? $failed : ($process->exitCode() ?: self::FAILURE);
+    }
+
+    /**
+     * Says what held the touched files back from the floor, and answers the
+     * exit code for it.
+     *
+     * @param  array<string, array{percentage: float, lines: string}>  $short
+     * @param  list<string>  $unselected
+     */
+    private function touchedVerdict(array $short, array $unselected, ?string $min = null): int
+    {
+        foreach ($short as $file => $result) {
+            $this->output->writeln(sprintf(
+                '  <fg=white;bg=red;options=bold> FAIL </> <fg=cyan;options=bold>%s</> is below the floor <fg=red;options=bold>%s %%</> / <fg=white;options=bold>%s %%</>%s',
+                $file,
+                ScopedCoverageReport::reached($result['percentage']),
+                ScopedCoverageReport::asked((float) $min),
+                $result['lines'] === '' ? ' (not in the coverage report)' : ", lines {$result['lines']} never run",
+            ));
+        }
+
+        if ($unselected !== []) {
+            $this->output->writeln('  <fg=white;bg=red;options=bold> FAIL </> no test selected for '.implode(', ', $unselected).': name one for the class, or have a test use it');
+        }
+
+        return $short === [] && $unselected === [] ? self::SUCCESS : self::FAILURE;
+    }
+
+    /**
+     * What a git command printed, trimmed; null where it failed or said
+     * nothing, so a ref that is not there reads the same as no output.
+     *
+     * @param  list<string>  $arguments
+     */
+    private function git(array $arguments): ?string
+    {
+        $result = Process::path(base_path())->run(['git', ...$arguments]);
+
+        return $result->successful() && trim($result->output()) !== '' ? trim($result->output()) : null;
     }
 
     /**
@@ -1299,6 +1491,7 @@ class ModuleTestCommand extends Command
             '{--shard= : Run one part of the run, as index/total — 2/4 is the second of four parts of about equal weight (after --from/--to/--limit)}',
             '{--durations= : A scoreboard written by --export=….json, whose seconds weigh each module for --shard; without one, a module weighs as many tests as it holds}',
             '{--pick= : The same as --limit}',
+            '{--touched= : Run only the tests the files changed since a git ref put in question, and hold each changed source file to --min on its own; the ref is the one given, or touched_base in config/module-test.php. Write it last or as --touched=ref, since a value takes the token after it}',
             '{--artisan : Run via php artisan test instead of the pest binary}',
             '{--export= : Write the scoreboard to a file; the extension picks the format ('.implode(', ', ScoreboardExport::formats()).'), and either half of the name may be left off — on its own it writes coverage.json (implies --totals)}',
         ];

@@ -30,9 +30,16 @@ use function Termwind\terminal;
  */
 class ScopedCoverageReport
 {
+    /**
+     * `$only` narrows the report from a directory to named files, given
+     * relative to the project with their `.php`.
+     *
+     * @param  list<string>|null  $only
+     */
     public function __construct(
         private readonly string $path,
         private readonly string $label,
+        private readonly ?array $only = null,
     ) {}
 
     /**
@@ -106,6 +113,55 @@ class ScopedCoverageReport
     public function total(string $clover): float
     {
         return $this->totalOf($this->read($clover) ?? []);
+    }
+
+    /**
+     * The files held to a floor of their own that fall under it, each with the
+     * lines nothing ran. A file in the report is measured by its own
+     * statements; one the report does not list has nothing to say for itself
+     * and is named with no lines, so it is not mistaken for covered.
+     *
+     * @return array<string, array{percentage: float, lines: string}>
+     */
+    public function shortfalls(string $clover, float $floor): array
+    {
+        $files = [];
+
+        foreach ($this->read($clover) ?? [] as $file) {
+            $files[$file['name'].'.php'] = $file;
+        }
+
+        $short = [];
+
+        foreach ($this->only ?? [] as $name) {
+            $file = $files[$name] ?? null;
+            $percentage = $file === null ? 0.0 : $this->percentageOf($file);
+
+            if (self::scoreOf($percentage) < self::floorOf($floor)) {
+                $short[$name] = ['percentage' => $percentage, 'lines' => $this->rangesOf($file['uncovered'] ?? [])];
+            }
+        }
+
+        return $short;
+    }
+
+    /**
+     * The files in the report with no statements to run, named with their
+     * `.php`.
+     *
+     * @return list<string>
+     */
+    public function statementless(string $clover): array
+    {
+        $names = [];
+
+        foreach ($this->read($clover) ?? [] as $file) {
+            if ($file['statements'] === 0) {
+                $names[] = $file['name'].'.php';
+            }
+        }
+
+        return $names;
     }
 
     /**
@@ -238,7 +294,7 @@ class ScopedCoverageReport
         foreach ($xml->xpath('//file') ?: [] as $file) {
             $name = str_replace($root, '', (string) $file['name']);
 
-            if (! str_starts_with($name, $prefix)) {
+            if ($this->only === null ? ! str_starts_with($name, $prefix) : ! in_array($name, $this->only, true)) {
                 continue;
             }
 

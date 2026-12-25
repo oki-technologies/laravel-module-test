@@ -57,6 +57,7 @@ php artisan module:test -t --from=Tag --to=12     # picking a run back up where 
 php artisan module:test -t --from=Tag --limit=5  # or just the next five of them
 php artisan module:test -t --root                 # every module, and the root tests/ suite beside them
 php artisan module:test -t --root Root            # the root suite on its own
+php artisan module:test -p --min=100 --touched    # only what the change touched, each file held to 100
 php artisan module:test -p --export                # the same scoreboard, kept as coverage.json
 php artisan module:test -p --export=coverage.png   # or as a picture of itself
 ```
@@ -102,6 +103,7 @@ than the directory it sits in. A module whose directory is there but whose entry
 | `--shard=` | Run one part of the run, as `index/total`: `2/4` is the second of four parts of about equal weight |
 | `--durations=` | A scoreboard written by `--export=….json`, whose seconds weigh each module for `--shard` |
 | `--export=` | Write the scoreboard to a file; the extension picks the format, and either half of the name may be left off (implies `--totals`) |
+| `--touched[=ref]` | Run the tests the files changed since `ref` put in question, and hold each changed source file to `--min` on its own; see [Gating a pull request](#gating-a-pull-request) |
 | `--artisan` | Run `php artisan test` rather than `vendor/bin/pest` |
 | `-p` | Pest's `--parallel`. Use it by default |
 | `--processes=` | How many parallel workers, instead of one per CPU core; implies `-p` |
@@ -116,6 +118,51 @@ Without it a module whose tests all pass is still named in `tests failed in …`
 it is depends on how the shards happen to fall. Only the empty shard is excused — a real
 failure still fails, and a module with no tests of its own still scores 0 % against the
 coverage floor.
+
+### Gating a pull request
+
+A pull request is gated by the tests of the files it touched and of their direct callers, with
+the floor held on the touched files alone. `--touched` does that in one run:
+
+```bash
+php artisan module:test -p --compact --min=100 --touched=origin/release/v1.0.8
+php artisan module:test -p --compact --min=100 --touched      # the ref from config, written last
+```
+
+The changed files are `git diff --name-only <ref>...HEAD`, what is changed but not committed,
+and what is new. A changed `.php` file under a module's `app/` (or the root `app/`) is touched
+source. The tests chosen for it are:
+
+- the test files the change itself touched;
+- a test in the same module named for the class (`Foo` is `FooTest`);
+- a test in any module, or the root suite, that names the class in full or in a `use`;
+- the same two for every source class that names the touched one, its direct callers.
+
+A name is searched for as text. Tests are chosen across modules, so a caller in another module
+is run too. Everything chosen runs in one process, as a `--filter` over the test classes, so
+`-p`, `--compact`, `--artisan` and a `--filter` of your own work as they do elsewhere.
+
+The run says how many source files and test files (and tests) were selected, why each is there,
+and which modules it left out and why — nothing changed in them, or only files outside `app/`
+changed, which the report does not measure.
+
+The report holds the touched files alone, a row each with the lines nothing ran. Each is held
+to `--min` on its own, so one file at 100 % does not carry another at 80 %, and the run fails
+naming every file under it with those lines. A touched source file with no test selected fails
+too, unless it has no statements to run. Without `--min` the rows are reported and nothing is
+held. The exit code is the child's where its tests failed.
+
+`ref` is the one given, otherwise `touched_base` in `config/module-test.php` (set through
+`MODULE_TEST_TOUCHED_BASE`), otherwise `origin/HEAD`, otherwise `origin/main`. The option takes
+the token after it as its value, so write it last or as `--touched=ref`; a ref git cannot read
+fails before anything runs. The change names the modules, so a module name, `--root`, `--totals`,
+`--export`, `--mins`, `--from`, `--to`, `--limit` and `--shard` are refused with it.
+
+What it does not see: a test reaching code only by a string, a container binding, a route, a
+view, an event name or a config key; a caller more than one step away; a change outside `app/`
+(routes, config, migrations, views), which is listed as not measured; and code whose only
+caller has no test of its own. Coverage is still collected over the whole source tree and
+reported for the touched files only. Run the whole module before a release.
 
 ### The root suite
 
