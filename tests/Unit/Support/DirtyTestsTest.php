@@ -1,7 +1,7 @@
 <?php
 
 use Illuminate\Support\Facades\File;
-use Oki\ModuleTest\Support\TouchedTests;
+use Oki\ModuleTest\Support\DirtyTests;
 use Oki\ModuleTest\Support\ScopedCoverageReport;
 
 beforeEach(function () {
@@ -25,7 +25,7 @@ it('finds a class named inside a string, written with doubled backslashes', func
     ($this->write)('modules/A/tests/BindTest.php', "<?php\nit('x', fn () => app('M\\\\A\\\\Foo'));\n");
     ($this->write)('modules/A/tests/LongerTest.php', "<?php\nit('x', fn () => M\\A\\FooBar::class);\n");
 
-    $plan = (new TouchedTests($this->root, $this->areas))->select(['modules/A/app/Foo.php']);
+    $plan = (new DirtyTests($this->root, $this->areas))->select(['modules/A/app/Foo.php']);
 
     expect(array_keys($plan['tests']))->toBe(['modules/A/tests/BindTest.php']);
 });
@@ -34,14 +34,14 @@ it('has no callers for a file that declares no namespace', function () {
     ($this->write)('modules/A/app/helpers.php', "<?php\nfunction helper() {}\n");
     ($this->write)('modules/A/app/Other.php', "<?php\nnamespace M\\A;\nclass Other { function a() { helpers(); } }\n");
 
-    $plan = (new TouchedTests($this->root, $this->areas))->select(['modules/A/app/helpers.php']);
+    $plan = (new DirtyTests($this->root, $this->areas))->select(['modules/A/app/helpers.php']);
 
     expect($plan['tests'])->toBe([])
         ->and($plan['sources'])->toBe(['modules/A/app/helpers.php' => []]);
 });
 
 it('says an area with nothing in it changed has no changed files, and one with other files changed', function () {
-    $plan = (new TouchedTests($this->root, $this->areas))->select(['modules/Gone/config/x.php']);
+    $plan = (new DirtyTests($this->root, $this->areas))->select(['modules/Gone/config/x.php']);
 
     expect($plan['skipped'])->toBe([
         'A' => 'no changed files',
@@ -70,4 +70,26 @@ describe('ScopedCoverageReport for named files', function () {
 
         unlink($clover);
     });
+});
+
+it('merges reports so that a line run by any of them is run, and writes nothing from none', function () {
+    $dir = sys_get_temp_dir().'/merge-'.uniqid();
+    mkdir($dir);
+    $one = "{$dir}/one.xml";
+    $two = "{$dir}/two.xml";
+    $file = fn (string $lines) => '<coverage><project><file name="'.base_path('a/One.php').'">'.$lines.'<metrics statements="2" coveredstatements="0"/></file><file name="'.base_path('a/Empty.php').'"><metrics statements="0" coveredstatements="0"/></file></project></coverage>';
+
+    file_put_contents($one, $file('<line num="3" type="stmt" count="0"/><line num="4" type="stmt" count="1"/><line num="5" type="method" count="9"/>'));
+    file_put_contents($two, $file('<line num="3" type="stmt" count="2"/><line num="4" type="stmt" count="0"/>'));
+
+    ScopedCoverageReport::merge([$one, $two, "{$dir}/gone.xml"], "{$dir}/all.xml");
+    $report = new ScopedCoverageReport('', 'Dirty', ['a/One.php']);
+
+    ScopedCoverageReport::merge(["{$dir}/gone.xml"], "{$dir}/none.xml");
+
+    expect($report->shortfalls("{$dir}/all.xml", 100))->toBe([])
+        ->and($report->statementless("{$dir}/all.xml"))->toBe([])
+        ->and(is_file("{$dir}/none.xml"))->toBeFalse();
+
+    File::deleteDirectory($dir);
 });

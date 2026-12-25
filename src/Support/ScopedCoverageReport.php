@@ -116,6 +116,53 @@ class ScopedCoverageReport
     }
 
     /**
+     * Several Clover reports written as one: a line counts as run where any
+     * of them ran it, so a file exercised by tests in more than one process
+     * is measured by all of them. Reports that are not there are passed over.
+     *
+     * @param  list<string>  $clovers
+     */
+    public static function merge(array $clovers, string $into): void
+    {
+        $files = [];
+
+        foreach ($clovers as $clover) {
+            $xml = is_file($clover) ? @simplexml_load_file($clover) : false;
+
+            foreach ($xml === false ? [] : ($xml->xpath('//file') ?: []) as $file) {
+                foreach ($file->line as $line) {
+                    if ((string) $line['type'] === 'stmt') {
+                        $name = (string) $file['name'];
+                        $number = (int) $line['num'];
+                        $files[$name][$number] = ($files[$name][$number] ?? 0) + (int) $line['count'];
+                    }
+                }
+
+                $files[(string) $file['name']] ??= [];
+            }
+        }
+
+        if ($files === []) {
+            return;
+        }
+
+        $xml = '<?xml version="1.0" encoding="UTF-8"?><coverage><project>';
+
+        foreach ($files as $name => $lines) {
+            ksort($lines);
+            $xml .= '<file name="'.htmlspecialchars($name, ENT_XML1).'">';
+
+            foreach ($lines as $number => $count) {
+                $xml .= '<line num="'.$number.'" type="stmt" count="'.$count.'"/>';
+            }
+
+            $xml .= '<metrics statements="'.count($lines).'" coveredstatements="'.count(array_filter($lines)).'"/></file>';
+        }
+
+        file_put_contents($into, $xml.'</project></coverage>');
+    }
+
+    /**
      * The files held to a floor of their own that fall under it, each with the
      * lines nothing ran. A file in the report is measured by its own
      * statements; one the report does not list has nothing to say for itself

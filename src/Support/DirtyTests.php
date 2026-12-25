@@ -11,20 +11,20 @@ namespace Oki\ModuleTest\Support;
  * An area is one place code lives: a module, or the root `app/`. Each has a
  * source directory and a tests directory, both relative to the project root.
  *
- * A changed file under an area's source directory is touched source. The tests
+ * A changed file under an area's source directory is changed source. The tests
  * chosen for it are, in widening order:
  *
- * - the test files the change itself touched;
+ * - the test files the change itself changed;
  * - a test in the same area named for the class (`Foo` -> `FooTest`);
  * - a test in any area that names the class by its full name, or by `use`;
- * - the same two for each class that names the touched one — its direct
+ * - the same two for each class that names the changed one — its direct
  *   callers — since a change to a callee is exercised by its callers' tests.
  *
  * A name is searched for as text, so what is only reached by a string, a
  * container binding, a route, a view or an event name is not found. Nothing is
  * subtracted: a test picked for one reason is not dropped for lacking another.
  */
-final class TouchedTests
+final class DirtyTests
 {
     /** @var array<string, array{area: array{label: string, source: string, tests: string}, text: string}>|null */
     private ?array $tests = null;
@@ -46,12 +46,12 @@ final class TouchedTests
      *     sources: array<string, list<string>>,
      *     tests: array<string, list<string>>,
      *     skipped: array<string, string>
-     * }  Touched source file => the tests chosen for it; every chosen test
+     * }  Changed source file => the tests chosen for it; every chosen test
      *    file => why; each area with nothing to measure => why.
      */
     public function select(array $changed): array
     {
-        $touched = [];
+        $sourceFiles = [];
         $changedTests = [];
         $elsewhere = [];
 
@@ -59,7 +59,7 @@ final class TouchedTests
             $area = $this->areaOf($path, 'source');
 
             match (true) {
-                $area !== null && str_ends_with($path, '.php') => $touched[$path] = $area,
+                $area !== null && str_ends_with($path, '.php') => $sourceFiles[$path] = $area,
                 $this->isTest($path) => $changedTests[] = $path,
                 default => $elsewhere[] = $path,
             };
@@ -72,7 +72,7 @@ final class TouchedTests
             $chosen[$test][] = 'changed';
         }
 
-        foreach ($touched as $path => $area) {
+        foreach ($sourceFiles as $path => $area) {
             $sources[$path] = [];
 
             foreach ($this->testsFor($path, $area) as $test => $why) {
@@ -93,26 +93,26 @@ final class TouchedTests
         return [
             'sources' => array_map(fn (array $tests): array => array_values(array_unique($tests)), $sources),
             'tests' => array_map(fn (array $why): array => array_values(array_unique($why)), $chosen),
-            'skipped' => $this->skipped(array_keys($touched), [...$changedTests, ...$elsewhere]),
+            'skipped' => $this->skipped(array_keys($sourceFiles), [...$changedTests, ...$elsewhere]),
         ];
     }
 
     /**
-     * Each area with no touched source, and why: nothing in it changed, or
+     * Each area with no changed source, and why: nothing in it changed, or
      * what changed is not code the report measures.
      *
-     * @param  list<string>  $touched
+     * @param  list<string>  $changed
      * @param  list<string>  $others
      * @return array<string, string>
      */
-    private function skipped(array $touched, array $others): array
+    private function skipped(array $changed, array $others): array
     {
         $skipped = [];
 
         foreach ($this->areas as $area) {
             $own = fn (string $path): bool => $this->under($path, $area['source']) || $this->under($path, $area['tests']);
 
-            if (array_filter($touched, $own) !== []) {
+            if (array_filter($changed, $own) !== []) {
                 continue;
             }
 

@@ -14,48 +14,48 @@ beforeEach(function () {
         ->mapWithKeys(fn (string $name): array => [$name => new NwidartModule(app(), $name, base_path("modules/{$name}"))])
         ->all());
 
-    $GLOBALS['touched_made'] = [];
-    $GLOBALS['touched_commands'] = [];
+    $GLOBALS['dirty_made'] = [];
+    $GLOBALS['dirty_commands'] = [];
 });
 
 afterEach(function () {
-    foreach ($GLOBALS['touched_made'] as $file) {
+    foreach ($GLOBALS['dirty_made'] as $file) {
         File::delete($file);
     }
 });
 
 /** A file under the project, removed with the test. */
-function touched_file(string $path, string $contents): void
+function dirty_file(string $path, string $contents): void
 {
     File::ensureDirectoryExists(dirname(base_path($path)));
     File::put(base_path($path), $contents);
 
-    $GLOBALS['touched_made'][] = base_path($path);
+    $GLOBALS['dirty_made'][] = base_path($path);
 }
 
-function touched_class(string $module, string $class, string $body = '', string $namespace = 'Modules\\%s\\App'): void
+function dirty_class(string $module, string $class, string $body = '', string $namespace = 'Modules\\%s\\App'): void
 {
-    touched_file("modules/{$module}/app/{$class}.php", '<?php'."\nnamespace ".sprintf($namespace, $module).";\nclass {$class} {{$body}}\n");
+    dirty_file("modules/{$module}/app/{$class}.php", '<?php'."\nnamespace ".sprintf($namespace, $module).";\nclass {$class} {{$body}}\n");
 }
 
-function touched_test(string $module, string $name, string $contents): void
+function dirty_test(string $module, string $name, string $contents): void
 {
-    touched_file("modules/{$module}/tests/Unit/{$name}.php", "<?php\n{$contents}\n");
+    dirty_file("modules/{$module}/tests/Unit/{$name}.php", "<?php\n{$contents}\n");
 }
 
 /**
  * The fake git and the fake child. `$diff` is what the branch changed,
- * `$dirty` what is not committed, `$lines` the Clover each touched file gets,
+ * `$dirty` what is not committed, `$lines` the Clover each changed file gets,
  * as `path => [line => times run]`.
  *
  * @param  list<string>  $diff
  * @param  array<string, array<int, int>>  $lines
  */
-function touched_fake(array $diff, array $lines = [], array $dirty = [], array $untracked = [], int $exit = 0, bool $writes = true, ?string $head = 'origin/main', bool $ref = true): void
+function dirty_fake(array $diff, array $lines = [], array $dirty = [], array $untracked = [], int $exit = 0, bool $writes = true, ?string $head = 'origin/main', bool $ref = true): void
 {
     Process::fake(function ($process) use ($diff, $dirty, $untracked, $lines, $exit, $writes, $head, $ref) {
         $command = $process->command;
-        $GLOBALS['touched_commands'][] = $command;
+        $GLOBALS['dirty_commands'][] = $command;
 
         if ($command[0] === 'git') {
             return match (true) {
@@ -89,28 +89,28 @@ function touched_fake(array $diff, array $lines = [], array $dirty = [], array $
     });
 }
 
-function touched_run(array $parameters = []): array
+function dirty_run(array $parameters = []): array
 {
     $output = new BufferedOutput;
-    $code = Artisan::call('module:test', ['--touched' => 'origin/release', '--min' => '100', ...$parameters], $output);
+    $code = Artisan::call('module:test', ['--dirty' => 'origin/release', '--min' => '100', ...$parameters], $output);
 
     return [$code, $output->fetch()];
 }
 
 function pest_command(): array
 {
-    return collect($GLOBALS['touched_commands'])->first(fn (array $command): bool => $command[0] !== 'git');
+    return collect($GLOBALS['dirty_commands'])->first(fn (array $command): bool => $command[0] !== 'git');
 }
 
-describe('--touched', function () {
+describe('--dirty', function () {
     it('runs the tests that are named for, or reference, the changed class and holds the file to the floor', function () {
-        touched_class('Example', 'Foo');
-        touched_test('Example', 'FooTest', "it('a', fn () => 1);\nit('b', fn () => 1);");
-        touched_test('Sample', 'OtherTest', 'use Modules\\Example\\App\\Foo;'."\nit('c', fn () => 1);");
-        touched_test('Sample', 'UnrelatedTest', "it('d', fn () => 1);");
-        touched_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1, 4 => 1]]);
+        dirty_class('Example', 'Foo');
+        dirty_test('Example', 'FooTest', "it('a', fn () => 1);\nit('b', fn () => 1);");
+        dirty_test('Sample', 'OtherTest', 'use Modules\\Example\\App\\Foo;'."\nit('c', fn () => 1);");
+        dirty_test('Sample', 'UnrelatedTest', "it('d', fn () => 1);");
+        dirty_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1, 4 => 1]]);
 
-        [$code, $output] = touched_run();
+        [$code, $output] = dirty_run();
         $command = pest_command();
 
         expect($code)->toBe(0)
@@ -125,67 +125,74 @@ describe('--touched', function () {
             ->and(implode(' ', $command))->toContain('--filter=/')
             ->and(implode(' ', $command))->toContain('Modules\\\\Example\\\\tests\\\\Unit\\\\FooTest')
             ->and(implode(' ', $command))->not->toContain('UnrelatedTest')
-            ->and($command)->not->toContain('--parallel');
+            ->and($command)->not->toContain('--parallel')
+            ->and($command)->toContain('modules/Example/tests');
+
+        $commands = collect($GLOBALS['dirty_commands'])->filter(fn (array $command): bool => $command[0] !== 'git');
+
+        expect($commands)->toHaveCount(2)
+            ->and($commands->last())->toContain('modules/Sample/tests')
+            ->and(implode(' ', $commands->last()))->not->toContain('FooTest');
     });
 
     it('selects the tests of a direct caller, in the same namespace or another', function () {
-        touched_class('Example', 'Foo');
-        touched_class('Example', 'Bar', 'public function run() { return new Foo; }');
-        touched_file('modules/Sample/app/Baz.php', "<?php namespace Modules\\Sample\\App;\nuse Modules\\Example\\App\\{Qux, Foo};\nclass Baz {}\n");
-        touched_test('Example', 'BarTest', "it('a', fn () => 1);");
-        touched_test('Sample', 'BazTest', "it('b', fn () => 1);");
-        touched_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1]]);
+        dirty_class('Example', 'Foo');
+        dirty_class('Example', 'Bar', 'public function run() { return new Foo; }');
+        dirty_file('modules/Sample/app/Baz.php', "<?php namespace Modules\\Sample\\App;\nuse Modules\\Example\\App\\{Qux, Foo};\nclass Baz {}\n");
+        dirty_test('Example', 'BarTest', "it('a', fn () => 1);");
+        dirty_test('Sample', 'BazTest', "it('b', fn () => 1);");
+        dirty_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1]]);
 
-        [$code, $output] = touched_run();
+        [$code, $output] = dirty_run();
 
         expect($code)->toBe(0)
             ->and($output)->toContain('caller Bar of Foo')
             ->and($output)->toContain('caller Baz of Foo');
     });
 
-    it('fails a touched file under the floor and names its lines, the ones never run', function () {
-        touched_class('Example', 'Foo');
-        touched_test('Example', 'FooTest', "it('a', fn () => 1);");
-        touched_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1, 4 => 0, 5 => 0, 7 => 0]]);
+    it('fails a changed file under the floor and names its lines, the ones never run', function () {
+        dirty_class('Example', 'Foo');
+        dirty_test('Example', 'FooTest', "it('a', fn () => 1);");
+        dirty_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1, 4 => 0, 5 => 0, 7 => 0]]);
 
-        [$code, $output] = touched_run();
+        [$code, $output] = dirty_run();
 
         expect($code)->toBe(1)
             ->and($output)->toContain('modules/Example/app/Foo.php is below the floor 25.00 % / 100.00 %, lines 4..5, 7 never run');
     });
 
     it('reports the files without holding them to a floor when none is given', function () {
-        touched_class('Example', 'Foo');
-        touched_test('Example', 'FooTest', "it('a', fn () => 1);");
-        touched_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 0]]);
+        dirty_class('Example', 'Foo');
+        dirty_test('Example', 'FooTest', "it('a', fn () => 1);");
+        dirty_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 0]]);
 
-        [$code] = touched_run(['--min' => null]);
+        [$code] = dirty_run(['--min' => null]);
 
         expect($code)->toBe(0);
     });
 
-    it('fails a touched file no test was selected for, unless it has nothing to run', function () {
-        touched_class('Example', 'Foo');
-        touched_class('Example', 'Contract');
-        touched_test('Example', 'ContractTest', "it('a', fn () => 1);");
-        touched_class('Sample', 'Lonely');
-        touched_fake(
+    it('fails a changed file no test was selected for, unless it has nothing to run', function () {
+        dirty_class('Example', 'Foo');
+        dirty_class('Example', 'Contract');
+        dirty_test('Example', 'ContractTest', "it('a', fn () => 1);");
+        dirty_class('Sample', 'Lonely');
+        dirty_fake(
             ['modules/Example/app/Foo.php', 'modules/Example/app/Contract.php', 'modules/Sample/app/Lonely.php'],
             ['modules/Example/app/Foo.php' => [], 'modules/Example/app/Contract.php' => [3 => 1], 'modules/Sample/app/Lonely.php' => [3 => 0]],
         );
 
-        [$code, $output] = touched_run();
+        [$code, $output] = dirty_run();
 
         expect($code)->toBe(1)
             ->and($output)->toContain('no test selected for modules/Sample/app/Lonely.php')
             ->and($output)->not->toContain('selected for modules/Example/app/Foo.php');
     });
 
-    it('runs nothing and fails when a touched file has no test at all', function () {
-        touched_class('Example', 'Foo');
-        touched_fake(['modules/Example/app/Foo.php']);
+    it('runs nothing and fails when a changed file has no test at all', function () {
+        dirty_class('Example', 'Foo');
+        dirty_fake(['modules/Example/app/Foo.php']);
 
-        [$code, $output] = touched_run();
+        [$code, $output] = dirty_run();
 
         expect($code)->toBe(1)
             ->and($output)->toContain('0 test files selected (0 tests)')
@@ -194,10 +201,10 @@ describe('--touched', function () {
     });
 
     it('passes where the change touches no source, saying why each module was left out', function () {
-        touched_file('modules/Example/routes/api.php', '<?php');
-        touched_fake(['modules/Example/routes/api.php', 'README.md']);
+        dirty_file('modules/Example/routes/api.php', '<?php');
+        dirty_fake(['modules/Example/routes/api.php', 'README.md']);
 
-        [$code, $output] = touched_run();
+        [$code, $output] = dirty_run();
 
         expect($code)->toBe(0)
             ->and($output)->toContain('Skipped Example: only files outside modules/Example/app/ changed, which are not measured')
@@ -205,10 +212,10 @@ describe('--touched', function () {
     });
 
     it('runs a changed test file with no coverage when no source changed', function () {
-        touched_test('Example', 'FooTest', "it('a', fn () => 1);");
-        touched_fake(['modules/Example/tests/Unit/FooTest.php']);
+        dirty_test('Example', 'FooTest', "it('a', fn () => 1);");
+        dirty_fake(['modules/Example/tests/Unit/FooTest.php']);
 
-        [$code, $output] = touched_run();
+        [$code, $output] = dirty_run();
 
         expect($code)->toBe(0)
             ->and($output)->toContain('0 source files, 1 test file selected')
@@ -217,13 +224,13 @@ describe('--touched', function () {
     });
 
     it('reads uncommitted and new files as changed too, and drops what is gone', function () {
-        touched_class('Example', 'Foo');
-        touched_class('Example', 'Bar');
-        touched_test('Example', 'FooTest', "it('a', fn () => 1);");
-        touched_test('Example', 'BarTest', "it('b', fn () => 1);");
-        touched_fake([], ['modules/Example/app/Foo.php' => [3 => 1], 'modules/Example/app/Bar.php' => [3 => 1]], ['modules/Example/app/Foo.php', 'modules/Example/app/Gone.php'], ['modules/Example/app/Bar.php']);
+        dirty_class('Example', 'Foo');
+        dirty_class('Example', 'Bar');
+        dirty_test('Example', 'FooTest', "it('a', fn () => 1);");
+        dirty_test('Example', 'BarTest', "it('b', fn () => 1);");
+        dirty_fake([], ['modules/Example/app/Foo.php' => [3 => 1], 'modules/Example/app/Bar.php' => [3 => 1]], ['modules/Example/app/Foo.php', 'modules/Example/app/Gone.php'], ['modules/Example/app/Bar.php']);
 
-        [$code, $output] = touched_run();
+        [$code, $output] = dirty_run();
 
         expect($code)->toBe(0)
             ->and($output)->toContain('2 source files')
@@ -231,42 +238,43 @@ describe('--touched', function () {
     });
 
     it('lists the first of the selected tests and counts the rest', function () {
-        touched_class('Example', 'Foo');
+        dirty_class('Example', 'Foo');
 
         foreach (range(1, 17) as $number) {
-            touched_test('Example', "Case{$number}Test", 'use Modules\\Example\\App\\Foo;');
+            dirty_test('Example', "Case{$number}Test", 'use Modules\\Example\\App\\Foo;');
         }
 
-        touched_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1]]);
+        dirty_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1]]);
 
-        [, $output] = touched_run();
+        [, $output] = dirty_run();
 
         expect($output)->toContain('17 test files selected')
             ->and($output)->toContain('and 2 more');
     });
 
     it('forwards -p, --compact and --artisan, and keeps a filter the caller gave', function () {
-        touched_class('Example', 'Foo');
-        touched_test('Example', 'FooTest', "it('a', fn () => 1);");
-        touched_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1]]);
+        dirty_class('Example', 'Foo');
+        dirty_test('Example', 'FooTest', "it('a', fn () => 1);");
+        dirty_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1]]);
 
-        touched_run(['--parallel' => true, '--compact' => true, '--artisan' => true, '--filter' => 'mine']);
+        dirty_run(['--parallel' => true, '--compact' => true, '--artisan' => true, '--filter' => 'mine']);
         $command = pest_command();
 
         expect($command)->toContain('--parallel')
             ->and($command)->toContain('--compact')
             ->and($command)->toContain('--filter=mine')
             ->and($command)->toContain('--do-not-fail-on-empty-test-suite')
+            ->and($command)->not->toContain('modules/Example/tests')
             ->and($command)->toContain(base_path('artisan'))
             ->and(implode(' ', $command))->not->toContain('FooTest');
     });
 
     it('anchors the root suite in the filter', function () {
-        touched_file('app/Helper.php', "<?php namespace App;\nclass Helper {}\n");
-        touched_file('tests/HelperTest.php', "<?php\nit('a', fn () => 1);\n");
-        touched_fake(['app/Helper.php'], ['app/Helper.php' => [3 => 1]]);
+        dirty_file('app/Helper.php', "<?php namespace App;\nclass Helper {}\n");
+        dirty_file('tests/HelperTest.php', "<?php\nit('a', fn () => 1);\n");
+        dirty_fake(['app/Helper.php'], ['app/Helper.php' => [3 => 1]]);
 
-        [$code, $output] = touched_run();
+        [$code, $output] = dirty_run();
 
         expect($code)->toBe(0)
             ->and($output)->toContain('tests/HelperTest.php')
@@ -274,12 +282,12 @@ describe('--touched', function () {
     });
 
     it('answers the failing exit code of the child, and a report that was never written', function () {
-        touched_class('Example', 'Foo');
-        touched_test('Example', 'FooTest', "it('a', fn () => 1);");
-        touched_fake(['modules/Example/app/Foo.php'], [], exit: 2, writes: false);
-        file_put_contents(ScopedCoverageReport::fileFor('touched'), '<coverage><project><file name="'.base_path('modules/Example/app/Foo.php').'"><metrics statements="0" coveredstatements="0"/></file></project></coverage>');
+        dirty_class('Example', 'Foo');
+        dirty_test('Example', 'FooTest', "it('a', fn () => 1);");
+        dirty_fake(['modules/Example/app/Foo.php'], [], exit: 2, writes: false);
+        file_put_contents(ScopedCoverageReport::fileFor('dirty-Example'), '<coverage><project><file name="'.base_path('modules/Example/app/Foo.php').'"><metrics statements="0" coveredstatements="0"/></file></project></coverage>');
 
-        [$code, $output] = touched_run();
+        [$code, $output] = dirty_run();
 
         expect($code)->toBe(2)
             ->and($output)->toContain('No coverage report was written')
@@ -288,54 +296,52 @@ describe('--touched', function () {
     });
 
     it('fails when the child fails, even where coverage holds', function () {
-        touched_class('Example', 'Foo');
-        touched_test('Example', 'FooTest', "it('a', fn () => 1);");
-        touched_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1]], exit: 0);
-        touched_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1]], exit: 1);
+        dirty_class('Example', 'Foo');
+        dirty_test('Example', 'FooTest', "it('a', fn () => 1);");
+        dirty_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1]], exit: 0);
+        dirty_fake(['modules/Example/app/Foo.php'], ['modules/Example/app/Foo.php' => [3 => 1]], exit: 1);
 
-        [$code] = touched_run();
+        [$code] = dirty_run();
 
         expect($code)->toBe(1);
     });
 
-    it('takes the base from config, then origin/HEAD, then origin/main', function () {
-        touched_class('Example', 'Foo');
-        touched_test('Example', 'FooTest', "it('a', fn () => 1);");
+    it('compares with HEAD alone where no ref is given, and adds the commits since a ref where one is', function () {
+        dirty_class('Example', 'Foo');
+        dirty_test('Example', 'FooTest', "it('a', fn () => 1);");
         $lines = ['modules/Example/app/Foo.php' => [3 => 1]];
 
-        touched_fake(['modules/Example/app/Foo.php'], $lines, head: 'origin/trunk');
-        Config::set('module-test.touched_base', 'origin/release/x');
-        [, $configured] = touched_run(['--touched' => '']);
+        dirty_fake(['modules/Example/app/Foo.php'], $lines);
+        [, $bare] = dirty_run(['--dirty' => '']);
+        $diffs = fn () => collect($GLOBALS['dirty_commands'])->filter(fn (array $command): bool => str_ends_with(end($command), '...HEAD'))->count();
+        $bareDiffs = $diffs();
 
-        Config::set('module-test.touched_base', null);
-        [, $head] = touched_run(['--touched' => '']);
+        [, $given] = dirty_run();
 
-        touched_fake(['modules/Example/app/Foo.php'], $lines, head: null);
-        [, $main] = touched_run(['--touched' => '']);
-
-        expect($configured)->toContain('Touched since origin/release/x')
-            ->and($head)->toContain('Touched since origin/trunk')
-            ->and($main)->toContain('Touched since origin/main');
+        expect($bare)->toContain('Dirty: 0 source files')
+            ->and($bareDiffs)->toBe(0)
+            ->and($given)->toContain('Dirty since origin/release: 1 source file')
+            ->and($diffs())->toBe(1);
     });
 
     it('refuses a base git cannot read', function () {
-        touched_fake([], ref: false);
+        dirty_fake([], ref: false);
 
-        [$code, $output] = touched_run(['--touched' => 'Example']);
+        [$code, $output] = dirty_run(['--dirty' => 'Example']);
 
         expect($code)->toBe(1)
             ->and($output)->toContain('Cannot read [Example] as a git ref');
     });
 
     it('refuses the options that choose modules, since the change does', function () {
-        touched_fake([]);
+        dirty_fake([]);
 
-        expect(touched_run(['modules' => ['Example']])[0])->toBe(1)
-            ->and(touched_run(['--totals' => true])[1])->toContain('--touched takes its modules from the change');
+        expect(dirty_run(['modules' => ['Example']])[0])->toBe(1)
+            ->and(dirty_run(['--totals' => true])[1])->toContain('--dirty takes its modules from the change');
         Process::assertNothingRan();
     });
 
-    it('leaves module:test alone without --touched', function () {
+    it('leaves module:test alone without --dirty', function () {
         Process::fake();
 
         $this->artisan('module:test', ['modules' => ['Example']])->assertSuccessful();
